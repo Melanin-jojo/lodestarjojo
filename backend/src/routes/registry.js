@@ -10,6 +10,9 @@ import {
   isAllowedReputationAgent,
   buildUnsignedRegistryTx,
   validatePreparedRegistrySubmission,
+  markPreparedRegistrySubmissionInFlight,
+  clearPreparedRegistrySubmissionInFlight,
+  consumePreparedRegistrySubmission,
   submitSignedRegistryTx,
   SERVICE_MAX_TTL,
   SERVICE_TTL_WARNING_LEDGERS,
@@ -269,7 +272,12 @@ router.get("/services/:id/history", async (req, res) => {
         .status(404)
         .json({ error: "Service not found", code: "NOT_FOUND" });
     }
-    const history = getReputationHistory(id);
+    const history = getReputationHistory(id)
+      .slice()
+      .sort((a, b) => {
+        if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+        return (b.eventCount ?? 0) - (a.eventCount ?? 0);
+      });
     res.json({ history });
   } catch (err) {
     logger.error({ err, id }, "GET /api/services/:id/history failed");
@@ -457,22 +465,51 @@ router.post("/registry/prepare-reactivate", writeRateLimiter(), async (req, res)
 });
 
 router.post("/registry/submit-signed-tx", writeRateLimiter(), async (req, res) => {
+  const { signedXdr, submitToken } = req.body ?? {};
   try {
-    const { signedXdr, submitToken } = req.body ?? {};
     if (!signedXdr || typeof signedXdr !== "string") {
       return res.status(400).json({ error: "`signedXdr` is required", code: "INVALID_BODY" });
     }
     if (!submitToken || typeof submitToken !== "string") {
       return res.status(400).json({ error: "`submitToken` is required", code: "INVALID_BODY" });
     }
-    validatePreparedRegistrySubmission(submitToken, signedXdr);
+    const prepared = validatePreparedRegistrySubmission(submitToken, signedXdr);
+    markPreparedRegistrySubmissionInFlight(submitToken);
 
     const result = await submitSignedRegistryTx(signedXdr);
-    logger.info({ hash: result.hash, id: result.id }, "Submitted wallet-signed registry tx");
-    res.json({ success: true, ...result });
+
+    let service = null;
+    let reconciliation = { status: "unknown", reason: "READ_UNAVAILABLE" };
+    if (prepared.action === "register" && result.id != null) {
+      try {
+        service = await getService(Number(result.id));
+        if (service) {
+          reconciliation = { status: "confirmed", serviceId: Number(result.id) };
+        } else {
+          reconciliation = { status: "pending", reason: "SERVICE_NOT_VISIBLE_YET", serviceId: Number(result.id) };
+        }
+      } catch (readErr) {
+        logger.warn({ err: readErr, id: result.id }, "POST /api/registry/submit-signed-tx: unable to reconcile registration state");
+        reconciliation = { status: "unknown", reason: "READ_FAILED", serviceId: Number(result.id) };
+      }
+    } else {
+      reconciliation = { status: "not_applicable" };
+    }
+
+    consumePreparedRegistrySubmission(submitToken);
+    logger.info({ hash: result.hash, id: result.id, reconciliation: reconciliation.status }, "Submitted wallet-signed registry tx");
+    res.json({ success: true, ...result, ...(service ? { service } : {}), reconciliation });
   } catch (err) {
+    if (typeof submitToken === "string") {
+      clearPreparedRegistrySubmissionInFlight(submitToken);
+    }
     if (err instanceof ContractError) {
-      const status = err.code === "TRANSACTION_TIMEOUT" ? 504 : 400;
+      const status =
+        err.code === "TRANSACTION_TIMEOUT"
+          ? 504
+          : err.code === "SUBMISSION_IN_PROGRESS"
+            ? 409
+            : 400;
       return res.status(status).json({ error: err.message, code: err.code });
     }
     logger.error({ err }, "POST /api/registry/submit-signed-tx failed");

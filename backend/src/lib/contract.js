@@ -90,6 +90,7 @@ const submitQueue = new PQueue({ concurrency: 1 });
 let currentSeqNum = null;
 let lastSeqSyncTime = 0;
 const preparedRegistrySubmissions = new Map();
+const inFlightRegistrySubmissions = new Set();
 let assembleTransactionForSubmit = rpc.assembleTransaction;
 
 // Pending transaction tracking is now imported from ./pendingTx.js
@@ -712,6 +713,9 @@ export function validatePreparedRegistrySubmission(submitToken, signedXdr) {
   if (!prepared) {
     throw new ContractError('Registry submission token is missing or expired', 'INVALID_SUBMIT_TOKEN');
   }
+  if (inFlightRegistrySubmissions.has(submitToken)) {
+    throw new ContractError('Registry submission is already in progress for this token', 'SUBMISSION_IN_PROGRESS');
+  }
 
   let tx;
   try {
@@ -740,8 +744,20 @@ export function validatePreparedRegistrySubmission(submitToken, signedXdr) {
     throw new ContractError('signedXdr does not match the prepared registry transaction', 'SUBMISSION_MISMATCH');
   }
 
-  preparedRegistrySubmissions.delete(submitToken);
   return prepared;
+}
+
+export function markPreparedRegistrySubmissionInFlight(submitToken) {
+  inFlightRegistrySubmissions.add(submitToken);
+}
+
+export function clearPreparedRegistrySubmissionInFlight(submitToken) {
+  inFlightRegistrySubmissions.delete(submitToken);
+}
+
+export function consumePreparedRegistrySubmission(submitToken) {
+  inFlightRegistrySubmissions.delete(submitToken);
+  preparedRegistrySubmissions.delete(submitToken);
 }
 
 /**

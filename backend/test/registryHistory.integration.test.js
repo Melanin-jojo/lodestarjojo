@@ -102,7 +102,12 @@ describe("GET /api/services/:id/history (integration)", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toMatch(/application\/json/);
-    expect(res.body).toEqual({ history });
+    expect(res.body).toEqual({
+      history: [
+        { timestamp: 1718170100000, delta: 1, newValue: 2 },
+        { timestamp: 1718170000000, delta: 1, newValue: 1 },
+      ],
+    });
     expect(contract.getService).toHaveBeenCalledWith(7);
     expect(mockGetReputationHistory).toHaveBeenCalledWith(7);
   });

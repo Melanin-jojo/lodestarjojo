@@ -135,7 +135,7 @@ router.get('/weather', async (req, res) => {
       `&current=temperature_2m,wind_speed_10m,weather_code` +
       `&forecast_days=1`;
 
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!response.ok) {
       throw new Error(`Open-Meteo error: ${response.status}`);
     }

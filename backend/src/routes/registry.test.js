@@ -19,6 +19,10 @@ const mockGetCurrentLedgerSequence = vi.fn();
 const SERVICE_MAX_TTL = 3_110_400;
 const SERVICE_TTL_WARNING_LEDGERS = 311_040;
 
+const mockMarkPreparedRegistrySubmissionInFlight = vi.fn();
+const mockClearPreparedRegistrySubmissionInFlight = vi.fn();
+const mockConsumePreparedRegistrySubmission = vi.fn();
+
 vi.mock('../lib/contract.js', () => ({
   listServices: (...args) => mockListServices(...args),
   listServicesByProvider: (...args) => mockListServicesByProvider(...args),
@@ -29,6 +33,9 @@ vi.mock('../lib/contract.js', () => ({
   isAllowedReputationAgent: (...args) => mockIsAllowedReputationAgent(...args),
   buildUnsignedRegistryTx: (...args) => mockBuildUnsignedRegistryTx(...args),
   validatePreparedRegistrySubmission: (...args) => mockValidatePreparedRegistrySubmission(...args),
+  markPreparedRegistrySubmissionInFlight: (...args) => mockMarkPreparedRegistrySubmissionInFlight(...args),
+  clearPreparedRegistrySubmissionInFlight: (...args) => mockClearPreparedRegistrySubmissionInFlight(...args),
+  consumePreparedRegistrySubmission: (...args) => mockConsumePreparedRegistrySubmission(...args),
   submitSignedRegistryTx: (...args) => mockSubmitSignedRegistryTx(...args),
   SERVICE_MAX_TTL: 3_110_400,
   SERVICE_TTL_WARNING_LEDGERS: 311_040,
@@ -633,19 +640,30 @@ describe('POST /api/registry/submit-signed-tx', () => {
   beforeEach(() => {
     mockValidatePreparedRegistrySubmission.mockReset();
     mockSubmitSignedRegistryTx.mockReset();
+    mockMarkPreparedRegistrySubmissionInFlight.mockReset();
+    mockClearPreparedRegistrySubmissionInFlight.mockReset();
+    mockConsumePreparedRegistrySubmission.mockReset();
+    mockGetService.mockReset();
   });
 
   it('submits wallet-signed registry transactions', async () => {
     mockValidatePreparedRegistrySubmission.mockReturnValueOnce({ action: 'register' });
     mockSubmitSignedRegistryTx.mockResolvedValueOnce({ hash: 'abc123', id: 12 });
+    mockGetService.mockResolvedValueOnce(makeService({ id: 12, name: 'Weather Oracle' }));
 
     const res = await request(app)
       .post('/api/registry/submit-signed-tx')
       .send({ signedXdr: 'AAAA_SIGNED_XDR', submitToken: 'submit-token-1' });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ success: true, hash: 'abc123', id: 12 });
+    expect(res.body.success).toBe(true);
+    expect(res.body.hash).toBe('abc123');
+    expect(res.body.id).toBe(12);
+    expect(res.body.reconciliation).toEqual({ status: 'confirmed', serviceId: 12 });
+    expect(res.body.service).toMatchObject({ id: 12, name: 'Weather Oracle' });
     expect(mockValidatePreparedRegistrySubmission).toHaveBeenCalledWith('submit-token-1', 'AAAA_SIGNED_XDR');
+    expect(mockMarkPreparedRegistrySubmissionInFlight).toHaveBeenCalledWith('submit-token-1');
+    expect(mockConsumePreparedRegistrySubmission).toHaveBeenCalledWith('submit-token-1');
   });
 
   it('requires signedXdr in the request body', async () => {
@@ -668,6 +686,52 @@ describe('POST /api/registry/submit-signed-tx', () => {
     expect(res.body.code).toBe('INVALID_BODY');
     expect(mockValidatePreparedRegistrySubmission).not.toHaveBeenCalled();
     expect(mockSubmitSignedRegistryTx).not.toHaveBeenCalled();
+  });
+
+  it('rejects a concurrent retry while the same prepared submission is in flight', async () => {
+    const { ContractError } = await import('../lib/ContractError.js');
+    mockValidatePreparedRegistrySubmission.mockImplementationOnce(() => {
+      throw new ContractError('Registry submission is already in progress for this token', 'SUBMISSION_IN_PROGRESS');
+    });
+
+    const res = await request(app)
+      .post('/api/registry/submit-signed-tx')
+      .send({ signedXdr: 'AAAA_SIGNED_XDR', submitToken: 'submit-token-1' });
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('SUBMISSION_IN_PROGRESS');
+    expect(mockSubmitSignedRegistryTx).not.toHaveBeenCalled();
+  });
+
+  it('returns reconciliation uncertainty when on-chain read cannot confirm the new service yet', async () => {
+    mockValidatePreparedRegistrySubmission.mockReturnValueOnce({ action: 'register' });
+    mockSubmitSignedRegistryTx.mockResolvedValueOnce({ hash: 'abc123', id: 12 });
+    mockGetService.mockResolvedValueOnce(null);
+
+    const res = await request(app)
+      .post('/api/registry/submit-signed-tx')
+      .send({ signedXdr: 'AAAA_SIGNED_XDR', submitToken: 'submit-token-1' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.reconciliation).toEqual({ status: 'pending', reason: 'SERVICE_NOT_VISIBLE_YET', serviceId: 12 });
+    expect(res.body.service).toBeUndefined();
+    expect(mockConsumePreparedRegistrySubmission).toHaveBeenCalledWith('submit-token-1');
+  });
+
+  it('clears in-flight marker when submission fails before success is confirmed', async () => {
+    const { ContractError } = await import('../lib/ContractError.js');
+    mockValidatePreparedRegistrySubmission.mockReturnValueOnce({ action: 'register' });
+    mockSubmitSignedRegistryTx.mockRejectedValueOnce(new ContractError('Transaction timeout', 'TRANSACTION_TIMEOUT'));
+
+    const res = await request(app)
+      .post('/api/registry/submit-signed-tx')
+      .send({ signedXdr: 'AAAA_SIGNED_XDR', submitToken: 'submit-token-1' });
+
+    expect(res.status).toBe(504);
+    expect(res.body.code).toBe('TRANSACTION_TIMEOUT');
+    expect(mockClearPreparedRegistrySubmissionInFlight).toHaveBeenCalledWith('submit-token-1');
+    expect(mockConsumePreparedRegistrySubmission).not.toHaveBeenCalled();
   });
 });
 
@@ -1055,7 +1119,29 @@ describe('GET /api/services/:id/history', () => {
     const res = await request(app).get('/api/services/1/history');
 
     expect(res.status).toBe(200);
-    expect(res.body.history).toEqual(history);
+    expect(res.body.history).toEqual([
+      { timestamp: 1718170100000, delta: 1, newValue: 2 },
+      { timestamp: 1718170000000, delta: 1, newValue: 1 },
+    ]);
+  });
+
+  it('returns deterministic order for events sharing the same timestamp and preserves duplicates', async () => {
+    const history = [
+      { timestamp: 1718170100000, delta: -1, newValue: 4, eventCount: 1 },
+      { timestamp: 1718170100000, delta: 2, newValue: 6, eventCount: 3 },
+      { timestamp: 1718170000000, delta: 1, newValue: 5 },
+    ];
+    mockGetService.mockResolvedValueOnce(makeService({ id: 42 }));
+    mockGetReputationHistory.mockReturnValueOnce(history);
+
+    const res = await request(app).get('/api/services/42/history');
+
+    expect(res.status).toBe(200);
+    expect(res.body.history).toHaveLength(3);
+    expect(res.body.history[0]).toMatchObject({ timestamp: 1718170100000, newValue: 6, eventCount: 3 });
+    expect(res.body.history[1]).toMatchObject({ timestamp: 1718170100000, newValue: 4, eventCount: 1 });
+    expect(res.body.history[2]).toMatchObject({ timestamp: 1718170000000, newValue: 5 });
+    expect(mockGetReputationHistory).toHaveBeenCalledWith(42);
   });
 
   it('should return 400 for invalid service ID', async () => {

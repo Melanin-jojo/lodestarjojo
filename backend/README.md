@@ -21,3 +21,6 @@ To enforce limits in aggregate across multiple instances, configure a shared Red
 ## Demo Scripts
 
 `scripts/demo/boost-scores.js` is a demo-only utility that inflates agent scores for UI demonstrations. It refuses to run unless `DEMO_MODE=true` and rejects any contract ID listed in `contract/deployments.json`. Do not use this script against a real deployment.
+## Weather demo route
+
+GET /demo/weather accepts optional lat and lon query params. Values must be numeric and within accepted bounds (lat -90..90, lon -180..180). Invalid coordinates return 400 with code: "INVALID_COORDINATES" and a descriptive error; upstream fetches are bounded by a 5s timeout.
